@@ -119,7 +119,7 @@ jobs:
                   val now = stage(it)
                   val key = it.getString("id") + ":" + now
                   if (now >= 60 || (it.getBoolean("d") && it.getInt("s") == now) || key in done(c)) null
-                  else Mission(key, it.getString("n"), max(10, it.getDouble("b").roundToInt()))
+                  else Mission(key, it.getString("n"), (it.getDouble("b") * (now - 1) / 59).roundToInt())
               }
 
               fun nextCycle(c: Context): Long? = list(c).filter { stage(it) < 60 }
