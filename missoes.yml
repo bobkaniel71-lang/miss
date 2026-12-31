@@ -1,0 +1,435 @@
+name: Missoes APK
+on:
+  push:
+    paths: [".github/workflows/missoes.yml", "missoes.html"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.10.2" }
+      - name: Write the app
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Debug
+            git config user.name builder; git config user.email builder@users.noreply.github.com
+            git add debug.keystore; git commit -m "Keep the same signing key"; git push
+          fi
+          P=app/src/main/java/com/example/missoes
+          mkdir -p $P app/src/main/assets
+          curl -fsSL https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.js -o app/src/main/assets/chart.js
+          cat > patch.py <<'E'
+          import re
+          raw = open('missoes.html', 'rb').read()
+          try: s = raw.decode('utf-8')
+          except UnicodeDecodeError: s = raw.decode('cp1252', 'replace')
+          s = s.replace('<head>', '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">', 1)
+          s = s.replace('https://cdn.jsdelivr.net/npm/chart.js', 'chart.js')
+          bridge = """<script>(function(){
+          const send=()=>Bridge.sync(JSON.stringify(missions.map(m=>({id:String(m.startDate),n:m.name,b:m.seconds||0,d:!!m.done,s:m.stage}))));
+          const old=saveMissions; saveMissions=function(){old();send();}; send();
+          })();</script></body>"""
+          s = s.replace('</body>', bridge, 1)
+          open('app/src/main/assets/index.html', 'w', encoding='utf-8').write(s)
+          E
+          python3 patch.py
+          cat > settings.gradle.kts <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Missoes"
+          include(":app")
+          E
+          cat > build.gradle.kts <<'E'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          E
+          cat > app/build.gradle.kts <<'E'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.missoes"
+              compileSdk = 35
+              defaultConfig { applicationId = "com.example.missoes"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              signingConfigs { getByName("debug") { storeFile = rootProject.file("debug.keystore") } }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          E
+          cat > app/src/main/AndroidManifest.xml <<'E'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <application android:label="Missoes" android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".Midnight" android:exported="false">
+                      <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+                  </receiver>
+                  <service android:name=".Core" android:exported="false" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-set mission timer and reminder"/>
+                  </service>
+              </application>
+          </manifest>
+          E
+          cat > $P/Data.kt <<'E'
+          package com.example.missoes
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import kotlin.math.*
+
+          data class Mission(val key: String, val name: String, val seconds: Int)
+
+          object Data {
+              private const val CYCLE = 3L * 86400000L
+              fun prefs(c: Context) = c.getSharedPreferences("d", Context.MODE_PRIVATE)
+              private fun list(c: Context): List<JSONObject> {
+                  val a = JSONArray(prefs(c).getString("missions", "[]"))
+                  return (0 until a.length()).map { a.getJSONObject(it) }
+              }
+              private fun stage(m: JSONObject) =
+                  min((System.currentTimeMillis() - m.getString("id").toLong()) / CYCLE + 1, 60L).toInt()
+
+              fun sync(c: Context, json: String) = prefs(c).edit().putString("missions", json).apply()
+
+              fun done(c: Context): Set<String> = prefs(c).getStringSet("done", emptySet())!!
+
+              fun finish(c: Context, key: String) =
+                  prefs(c).edit().putStringSet("done", done(c) + key).apply()
+
+              fun pending(c: Context): List<Mission> = list(c).mapNotNull {
+                  val now = stage(it)
+                  val key = it.getString("id") + ":" + now
+                  if (now >= 60 || (it.getBoolean("d") && it.getInt("s") == now) || key in done(c)) null
+                  else Mission(key, it.getString("n"), max(10, (it.getDouble("b") * (now - 1) / 59).roundToInt()))
+              }
+
+              fun nextCycle(c: Context): Long? = list(c).filter { stage(it) < 60 }
+                  .map { it.getString("id").toLong() + stage(it) * CYCLE }.minOrNull()
+          }
+          E
+          cat > $P/Midnight.kt <<'E'
+          package com.example.missoes
+
+          import android.app.*
+          import android.content.*
+
+          class Midnight : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  schedule(context)
+                  if (Data.pending(context).isNotEmpty())
+                      context.startForegroundService(Intent(context, Core::class.java))
+              }
+
+              companion object {
+                  fun schedule(context: Context) {
+                      val time = Data.nextCycle(context) ?: return
+                      val ring = PendingIntent.getBroadcast(
+                          context, 0, Intent(context, Midnight::class.java),
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      context.getSystemService(AlarmManager::class.java)
+                          .setAlarmClock(AlarmManager.AlarmClockInfo(time, null), ring)
+                  }
+              }
+          }
+          E
+          cat > $P/Core.kt <<'E'
+          package com.example.missoes
+
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.media.*
+          import android.os.*
+          import android.provider.Settings
+          import android.view.*
+          import android.widget.*
+          import kotlin.math.*
+
+          class Core : Service() {
+              private val main = Handler(Looper.getMainLooper())
+              private val nag = Handler(Looper.getMainLooper())
+              private var view: LinearLayout? = null
+              private var label: TextView? = null
+              private var button: Button? = null
+              private var wake: PowerManager.WakeLock? = null
+              private var pick = 0
+              private var name = ""
+              private var key = ""
+              private var total = 0
+              private var left = 0L
+              private var end = 0L
+              private var running = false
+              private var nagging = false
+              private var quietUntil = 0L
+              private var accepted = false
+              private var size = 1
+              private var sent = 0
+              private var waves = 0
+              private var high = 0
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      update()
+                      main.postDelayed(this, 500)
+                  }
+              }
+
+              private fun update() {
+                  val now = SystemClock.elapsedRealtime()
+                  if (running && now >= end) {
+                      Data.finish(this, key)
+                      running = false
+                      key = ""
+                      accepted = false
+                      quietUntil = 0
+                  }
+                  val list = Data.pending(this)
+                  if (list.isEmpty()) { stopSelf(); return }
+                  if (!running) {
+                      val m = list[pick % list.size]
+                      if (m.key != key || m.seconds != total) {
+                          key = m.key; name = m.name; total = m.seconds; left = m.seconds * 1000L
+                      }
+                      if (!nagging && now >= quietUntil) { accepted = false; startNag() }
+                  }
+                  val s = ((if (running) end - now else left) + 999) / 1000
+                  label?.text = "$name\n${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+                  button?.text = if (running) "PAUSE" else if (accepted) "PLAY" else "I'LL DO IT"
+              }
+
+              private fun toggle() {
+                  val now = SystemClock.elapsedRealtime()
+                  if (running) {
+                      left = max(0, end - now); running = false; accepted = true; quietUntil = now + 10000
+                  } else if (!accepted) {
+                      accepted = true; quietUntil = now + 10000; stopNag()
+                      hold(60000)
+                  } else {
+                      running = true; end = now + left; stopNag()
+                      hold(left + 60000)
+                  }
+                  update()
+              }
+
+              private fun hold(ms: Long) {
+                  if (wake?.isHeld == true) wake?.release()
+                  wake?.acquire(ms)
+              }
+
+              private val wave = object : Runnable {
+                  override fun run() {
+                      if (waves++ >= 180) return
+                      if (sent >= 16) high++
+                      for (i in 0 until size) nag.postDelayed({ one() }, i * 250L)
+                      size = min(size * 2, 16)
+                      nag.postDelayed(this, 10000)
+                  }
+              }
+
+              private fun startNag() {
+                  nagging = true; size = 1; sent = 0; waves = 0; high = 0
+                  hold(1860000)
+                  nag.post(wave)
+              }
+
+              private fun stopNag() {
+                  nagging = false
+                  nag.removeCallbacksAndMessages(null)
+                  val manager = getSystemService(NotificationManager::class.java)
+                  for (i in 0 until 40) manager.cancel(2 + i)
+              }
+
+              private fun one() {
+                  sent++
+                  getSystemService(NotificationManager::class.java)
+                      .notify(2 + sent % 40, build("Time to do: $name ($sent)"))
+                  beep(min(880.0 + high * 300, 3000.0), min(0.3 + high * 0.25, 1.0))
+              }
+
+              private fun beep(freq: Double, volume: Double) {
+                  val rate = 44100
+                  val data = ShortArray(rate / 5) { (sin(2 * PI * freq * it / rate) * volume * 32767).toInt().toShort() }
+                  val track = AudioTrack.Builder()
+                      .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+                      .setAudioFormat(AudioFormat.Builder().setSampleRate(rate)
+                          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                      .setTransferMode(AudioTrack.MODE_STATIC)
+                      .setBufferSizeInBytes(data.size * 2).build()
+                  track.write(data, 0, data.size)
+                  track.play()
+                  main.postDelayed({ track.release() }, 240)
+              }
+
+              private fun build(text: String): Notification {
+                  val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  val play = PendingIntent.getService(this, 1, Intent(this, Core::class.java).setAction("play"), PendingIntent.FLAG_IMMUTABLE)
+                  return Notification.Builder(this, "nag")
+                      .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                      .setContentTitle("Missoes")
+                      .setContentText(text)
+                      .setContentIntent(open)
+                      .addAction(Notification.Action.Builder(null, "I'll do it", play).build())
+                      .build()
+              }
+
+              private fun showBubble() {
+                  if (view != null || !Settings.canDrawOverlays(this)) return
+                  val windows = getSystemService(WindowManager::class.java)
+                  val params = WindowManager.LayoutParams(
+                      -2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 30; y = 200 }
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.rgb(30, 30, 80))
+                      setPadding(24, 16, 24, 16)
+                  }
+                  label = TextView(this).apply { setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER; maxWidth = 450 }
+                  button = Button(this).apply { setOnClickListener { toggle() } }
+                  var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
+                  label!!.setOnTouchListener { _, e ->
+                      if (e.action == MotionEvent.ACTION_DOWN) {
+                          downX = e.rawX; downY = e.rawY; startX = params.x; startY = params.y
+                      } else if (e.action == MotionEvent.ACTION_MOVE) {
+                          params.x = startX + (e.rawX - downX).toInt(); params.y = startY + (e.rawY - downY).toInt()
+                          windows.updateViewLayout(box, params)
+                      } else if (e.action == MotionEvent.ACTION_UP && abs(e.rawX - downX) < 15 && abs(e.rawY - downY) < 15 && !running) {
+                          pick++; update()
+                      }
+                      true
+                  }
+                  box.addView(label); box.addView(button)
+                  windows.addView(box, params)
+                  view = box
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val channel = NotificationChannel("nag", "Reminders", NotificationManager.IMPORTANCE_HIGH)
+                  channel.setSound(null, null)
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+                  startForeground(1, build("Missions waiting"))
+                  wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "missoes:wake")
+                  wake?.setReferenceCounted(false)
+                  showBubble()
+                  main.post(tick)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
+                  showBubble()
+                  if (intent?.action == "open" && !nagging) quietUntil = SystemClock.elapsedRealtime() + 30000
+                  if (intent?.action == "play" && !running && !accepted) { update(); toggle() }
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  main.removeCallbacksAndMessages(null)
+                  stopNag()
+                  view?.let { getSystemService(WindowManager::class.java).removeView(it) }
+                  if (wake?.isHeld == true) wake?.release()
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          E
+          cat > $P/MainActivity.kt <<'E'
+          package com.example.missoes
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.webkit.*
+          import android.widget.*
+          import org.json.JSONArray
+
+          class MainActivity : Activity() {
+              private lateinit var web: WebView
+
+              private fun startCore() {
+                  if (Data.pending(this).isNotEmpty())
+                      startForegroundService(Intent(this, Core::class.java).setAction("open"))
+              }
+
+              private fun tickDone() {
+                  val done = JSONArray(Data.done(this).toList()).toString()
+                  web.evaluateJavascript(
+                      "(function(d){missions.forEach(function(m,i){if(d.indexOf(m.startDate+':'+m.stage)>=0&&!m.done)toggleMission(i)})})($done)",
+                      null
+                  )
+              }
+
+              inner class Bridge {
+                  @JavascriptInterface
+                  fun sync(json: String) {
+                      Data.sync(this@MainActivity, json)
+                      runOnUiThread { Midnight.schedule(this@MainActivity); startCore() }
+                  }
+              }
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  Midnight.schedule(this)
+                  web = WebView(this).apply {
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      webChromeClient = WebChromeClient()
+                      webViewClient = object : WebViewClient() {
+                          override fun onPageFinished(view: WebView, url: String) = tickDone()
+                      }
+                      addJavascriptInterface(Bridge(), "Bridge")
+                      loadUrl("file:///android_asset/index.html")
+                  }
+                  val float = Button(this).apply {
+                      text = "Allow floating timer"
+                      setOnClickListener {
+                          if (Settings.canDrawOverlays(this@MainActivity)) startCore()
+                          else startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      }
+                  }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      fitsSystemWindows = true
+                      addView(float)
+                      addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+                  })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  startCore()
+                  tickDone()
+              }
+          }
+          E
+      - run: gradle assembleDebug
+      - run: gh release create "missoes-$GITHUB_RUN_NUMBER" app/build/outputs/apk/debug/app-debug.apk --title "Missoes"
+        env:
+          GH_TOKEN: ${{ github.token }}
